@@ -18,7 +18,7 @@
 | **`grape-win-linux-x64`** | Linux **x86-64** (static musl) | **x86-64** (`PE32+`) Рё **x86-32** (`PE32`) |
 | **`grape-win-linux-arm64`** | Linux **ARM64** (static musl) | **x86-64** (`PE32+`) Рё **x86-32** (`PE32`) |
 
-Р”Р»СЏ СѓРїР°РєРѕРІРєРё **Linux `.AppImage`** (`x86_64` Рё `aarch64`) РґРѕР±Р°РІР»РµРЅ GitHub Actions workflow [`ci/release-appimage.yml`](ci/release-appimage.yml) (Р·Р°РїСѓСЃРєР°РµС‚СЃСЏ Р°РІС‚РѕРјР°С‚РёС‡РµСЃРєРё РїРѕ С‚РµРіСѓ `v*` РёР»Рё РІСЂСѓС‡РЅСѓСЋ С‡РµСЂРµР· `workflow_dispatch`).
+Р”Р»СЏ СѓРїР°РєРѕРІРєРё **Linux `.AppImage`** (`x86_64` Рё `aarch64`) РґРѕР±Р°РІР»РµРЅ GitHub Actions workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) (Р·Р°РїСѓСЃРєР°РµС‚СЃСЏ Р°РІС‚РѕРјР°С‚РёС‡РµСЃРєРё РїРѕ С‚РµРіСѓ `v*` РёР»Рё РІСЂСѓС‡РЅСѓСЋ С‡РµСЂРµР· `workflow_dispatch`).
 
 ## РЇР·С‹РєРё
 - **РЎР°Рј РєРѕРјРїРёР»СЏС‚РѕСЂ:** **Rust** (`src/*.rs`, edition 2021, 0 Р·Р°РІРёСЃРёРјРѕСЃС‚РµР№).
