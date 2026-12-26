@@ -1,6 +1,6 @@
 [package]
 name = "grape-win"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Direct GrapeLang (GL-26, .manda) to native Windows x86-64 PE32+ (.exe) compiler written in pure Rust (zero dependencies, zero external linker)."
