@@ -32,7 +32,8 @@ const IAT_GET_CURSOR_POS: usize = 16;
 const IAT_SCREEN_TO_CLIENT: usize = 17;
 const IAT_POST_QUIT_MESSAGE: usize = 18;
 const IAT_GET_CLIENT_RECT: usize = 19;
-const IAT_STRETCH_DI_BITS: usize = 20;
+const IAT_GET_FOREGROUND_WINDOW: usize = 20;
+const IAT_STRETCH_DI_BITS: usize = 21;
 
 fn build_import_table_32() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
@@ -62,14 +63,15 @@ fn build_import_table_32() -> Vec<(&'static str, Vec<&'static str>)> {
                 "GetAsyncKeyState", // 15
                 "GetCursorPos",     // 16
                 "ScreenToClient",   // 17
-                "PostQuitMessage",  // 18
-                "GetClientRect",    // 19
+                "PostQuitMessage",     // 18
+                "GetClientRect",       // 19
+                "GetForegroundWindow", // 20
             ],
         ),
         (
             "GDI32.dll",
             vec![
-                "StretchDIBits", // 20
+                "StretchDIBits", // 21
             ],
         ),
     ]
@@ -121,6 +123,7 @@ pub struct Codegen32 {
     rt_win_rect: usize,
     rt_win_present: usize,
     rt_win_mouse: usize,
+    rt_win_key: usize,
 
     // Common rdata
     str_true: (usize, usize),
@@ -165,6 +168,7 @@ impl Codegen32 {
             rt_win_rect: 0,
             rt_win_present: 0,
             rt_win_mouse: 0,
+            rt_win_key: 0,
             str_true: (0, 0),
             str_false: (0, 0),
             str_nl: (0, 0),
@@ -214,6 +218,7 @@ impl Codegen32 {
         cg.rt_win_rect = cg.asm.new_label();
         cg.rt_win_present = cg.asm.new_label();
         cg.rt_win_mouse = cg.asm.new_label();
+        cg.rt_win_key = cg.asm.new_label();
 
         for g in &prog.globals {
             let idx = cg.data_count;
@@ -759,6 +764,27 @@ impl Codegen32 {
         self.asm.idiv_r(Reg32::Ecx);
         self.asm.bind(l_mdone);
         self.asm.mov_rr(Reg32::Esp, Reg32::Ebp);
+        self.asm.pop(Reg32::Ebp);
+        self.asm.ret();
+
+        // ---- __gw_win_key(cdecl: [ebp+8]=vk) -> 1 only if our window is foreground AND key is down ----
+        self.asm.bind(self.rt_win_key);
+        self.asm.push(Reg32::Ebp);
+        self.asm.mov_rr(Reg32::Ebp, Reg32::Esp);
+        self.asm.call_iat(IAT_GET_FOREGROUND_WINDOW);
+        self.asm.mov_r_data(Reg32::Ecx, self.g_hwnd);
+        let l_k_active = self.asm.new_label();
+        self.asm.cmp_rr(Reg32::Eax, Reg32::Ecx);
+        self.asm.jcc(Cond32::E, l_k_active);
+        self.asm.xor_rr(Reg32::Eax, Reg32::Eax);
+        self.asm.pop(Reg32::Ebp);
+        self.asm.ret();
+        self.asm.bind(l_k_active);
+        self.asm.push_ebp(8);
+        self.asm.call_iat(IAT_GET_ASYNC_KEY_STATE);
+        self.asm.shr_ri8(Reg32::Eax, 15);
+        self.asm.mov_ri32(Reg32::Ecx, 1);
+        self.asm.and_rr(Reg32::Eax, Reg32::Ecx);
         self.asm.pop(Reg32::Ebp);
         self.asm.ret();
     }
@@ -1356,10 +1382,8 @@ impl Codegen32 {
                     "win_key" if args.len() == 1 => {
                         self.compile_expr(&args[0])?;
                         self.asm.push(Reg32::Eax);
-                        self.asm.call_iat(IAT_GET_ASYNC_KEY_STATE);
-                        self.asm.shr_ri8(Reg32::Eax, 15);
-                        self.asm.mov_ri32(Reg32::Ecx, 1);
-                        self.asm.and_rr(Reg32::Eax, Reg32::Ecx);
+                        self.asm.call_label(self.rt_win_key);
+                        self.asm.add_ri32(Reg32::Esp, 4);
                         return Ok(());
                     }
                     "win_mouse_x" if args.is_empty() => {
@@ -1376,10 +1400,19 @@ impl Codegen32 {
                     }
                     "win_mouse_down" if args.is_empty() => {
                         self.asm.push_imm(1); // VK_LBUTTON
-                        self.asm.call_iat(IAT_GET_ASYNC_KEY_STATE);
-                        self.asm.shr_ri8(Reg32::Eax, 15);
-                        self.asm.mov_ri32(Reg32::Ecx, 1);
-                        self.asm.and_rr(Reg32::Eax, Reg32::Ecx);
+                        self.asm.call_label(self.rt_win_key);
+                        self.asm.add_ri32(Reg32::Esp, 4);
+                        return Ok(());
+                    }
+                    "sfx_init" if args.is_empty() => {
+                        return Ok(());
+                    }
+                    "sfx_play" if args.len() == 1 => {
+                        self.compile_expr(&args[0])?;
+                        return Ok(());
+                    }
+                    "bgm_toggle" if args.is_empty() => {
+                        self.asm.mov_ri32(Reg32::Eax, 0);
                         return Ok(());
                     }
                     "mem_alloc" if args.len() == 1 => {

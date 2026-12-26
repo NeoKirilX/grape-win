@@ -1,4 +1,5 @@
 mod ast;
+mod audio;
 mod codegen;
 mod codegen32;
 mod lexer;

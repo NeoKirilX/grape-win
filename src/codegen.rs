@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::ast::*;
+use crate::audio::{build_audio_bank, NUM_SFX, SAMPLE_RATE};
 use crate::pe::{build_pe64, PeBuildInput};
 use crate::x64::{Asm, Cond, FixupTarget, Reg};
 
@@ -30,7 +31,14 @@ const IAT_GET_CURSOR_POS: usize = 16;
 const IAT_SCREEN_TO_CLIENT: usize = 17;
 const IAT_POST_QUIT_MESSAGE: usize = 18;
 const IAT_GET_CLIENT_RECT: usize = 19;
-const IAT_STRETCH_DI_BITS: usize = 20;
+const IAT_GET_FOREGROUND_WINDOW: usize = 20;
+const IAT_STRETCH_DI_BITS: usize = 21;
+const IAT_WAVE_OUT_OPEN: usize = 22;
+const IAT_WAVE_OUT_PREPARE_HEADER: usize = 23;
+const IAT_WAVE_OUT_WRITE: usize = 24;
+const IAT_WAVE_OUT_RESET: usize = 25;
+const IAT_WAVE_OUT_PAUSE: usize = 26;
+const IAT_WAVE_OUT_RESTART: usize = 27;
 
 fn build_import_table() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
@@ -60,14 +68,26 @@ fn build_import_table() -> Vec<(&'static str, Vec<&'static str>)> {
                 "GetAsyncKeyState", // 15
                 "GetCursorPos",     // 16
                 "ScreenToClient",   // 17
-                "PostQuitMessage",  // 18
-                "GetClientRect",    // 19
+                "PostQuitMessage",     // 18
+                "GetClientRect",       // 19
+                "GetForegroundWindow", // 20
             ],
         ),
         (
             "GDI32.dll",
             vec![
-                "StretchDIBits", // 20
+                "StretchDIBits", // 21
+            ],
+        ),
+        (
+            "WINMM.dll",
+            vec![
+                "waveOutOpen",          // 22
+                "waveOutPrepareHeader", // 23
+                "waveOutWrite",         // 24
+                "waveOutReset",         // 25
+                "waveOutPause",         // 26
+                "waveOutRestart",       // 27
             ],
         ),
     ]
@@ -114,6 +134,12 @@ pub struct Codegen {
     g_fb: usize,
     g_scale: usize,
     g_quit: usize,
+    g_hwave_bgm: usize,
+    g_hwave_sfx: usize,
+    g_bgm_muted: usize,
+    g_bgm_hdr: usize,  // 6 qwords (48B WAVEHDR)
+    g_sfx_hdrs: usize, // NUM_SFX * 6 qwords
+    has_audio: bool,
 
     // Runtime labels
     rt_print_str: usize,
@@ -129,6 +155,10 @@ pub struct Codegen {
     rt_win_rect: usize,
     rt_win_present: usize,
     rt_win_mouse: usize,
+    rt_win_key: usize,
+    rt_sfx_init: usize,
+    rt_sfx_play: usize,
+    rt_bgm_toggle: usize,
 
     // Common rdata
     str_true: (usize, usize),
@@ -137,6 +167,10 @@ pub struct Codegen {
     str_assert_pfx: (usize, usize),
     str_wnd_cls: (usize, usize),
     bmi_off: usize,
+    wfx_off: usize,
+    bgm_off: usize,
+    bgm_len: usize,
+    sfx_meta: Vec<(usize, usize)>,
 
     // Per-function state
     locals: HashMap<String, LocalSlot>,
@@ -147,7 +181,56 @@ pub struct Codegen {
 }
 
 impl Codegen {
+    fn expr_uses_audio(e: &Expr) -> bool {
+        match e {
+            Expr::Call { name, args } => {
+                matches!(name.as_str(), "sfx_init" | "sfx_play" | "bgm_toggle")
+                    || args.iter().any(Self::expr_uses_audio)
+            }
+            Expr::Bin { lhs, rhs, .. } => Self::expr_uses_audio(lhs) || Self::expr_uses_audio(rhs),
+            Expr::Unary { expr, .. } => Self::expr_uses_audio(expr),
+            Expr::Ternary { cond, then_e, else_e } => {
+                Self::expr_uses_audio(cond)
+                    || Self::expr_uses_audio(then_e)
+                    || Self::expr_uses_audio(else_e)
+            }
+            Expr::FStr(parts) => parts.iter().any(|p| match p {
+                FStrPart::Expr(ex) => Self::expr_uses_audio(ex),
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
+    fn stmt_uses_audio(s: &Stmt) -> bool {
+        match s {
+            Stmt::VarDecl { init, .. } => Self::expr_uses_audio(init),
+            Stmt::Assign { expr, .. } => Self::expr_uses_audio(expr),
+            Stmt::Return(Some(e)) | Stmt::Expr(e) => Self::expr_uses_audio(e),
+            Stmt::Assert { cond, .. } => Self::expr_uses_audio(cond),
+            Stmt::If { cond, then_body, elifs, else_body } => {
+                Self::expr_uses_audio(cond)
+                    || then_body.iter().any(Self::stmt_uses_audio)
+                    || else_body.iter().any(Self::stmt_uses_audio)
+                    || elifs.iter().any(|(c, b)| Self::expr_uses_audio(c) || b.iter().any(Self::stmt_uses_audio))
+            }
+            Stmt::While { cond, body } => {
+                Self::expr_uses_audio(cond) || body.iter().any(Self::stmt_uses_audio)
+            }
+            Stmt::ForRange { start, end, body, .. } => {
+                Self::expr_uses_audio(start)
+                    || Self::expr_uses_audio(end)
+                    || body.iter().any(Self::stmt_uses_audio)
+            }
+            _ => false,
+        }
+    }
+
     pub fn compile(prog: &Program, gui: bool) -> Result<(Vec<u8>, CompileStats), String> {
+        let has_audio = prog
+            .functions
+            .iter()
+            .any(|f| f.body.iter().any(Self::stmt_uses_audio));
         let mut cg = Self {
             asm: Asm::new(),
             rdata: Vec::new(),
@@ -160,6 +243,12 @@ impl Codegen {
             g_fb: 0,
             g_scale: 0,
             g_quit: 0,
+            g_hwave_bgm: 0,
+            g_hwave_sfx: 0,
+            g_bgm_muted: 0,
+            g_bgm_hdr: 0,
+            g_sfx_hdrs: 0,
+            has_audio,
             rt_print_str: 0,
             rt_print_cstr: 0,
             rt_print_i64: 0,
@@ -173,12 +262,20 @@ impl Codegen {
             rt_win_rect: 0,
             rt_win_present: 0,
             rt_win_mouse: 0,
+            rt_win_key: 0,
+            rt_sfx_init: 0,
+            rt_sfx_play: 0,
+            rt_bgm_toggle: 0,
             str_true: (0, 0),
             str_false: (0, 0),
             str_nl: (0, 0),
             str_assert_pfx: (0, 0),
             str_wnd_cls: (0, 0),
             bmi_off: 0,
+            wfx_off: 0,
+            bgm_off: 0,
+            bgm_len: 0,
+            sfx_meta: Vec::new(),
             locals: HashMap::new(),
             next_slot: 0,
             cur_ret_label: 0,
@@ -191,6 +288,15 @@ impl Codegen {
         cg.g_fb = cg.alloc_sys_global();
         cg.g_scale = cg.alloc_sys_global();
         cg.g_quit = cg.alloc_sys_global();
+        if has_audio {
+            cg.g_hwave_bgm = cg.alloc_sys_global();
+            cg.g_hwave_sfx = cg.alloc_sys_global();
+            cg.g_bgm_muted = cg.alloc_sys_global();
+            cg.g_bgm_hdr = cg.data_count;
+            cg.data_count += 6;
+            cg.g_sfx_hdrs = cg.data_count;
+            cg.data_count += NUM_SFX * 6;
+        }
 
         cg.str_true = cg.intern_bytes(b"true");
         cg.str_false = cg.intern_bytes(b"false");
@@ -211,6 +317,33 @@ impl Codegen {
         bmi[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
         cg.rdata.extend_from_slice(&bmi);
 
+        // Embed procedural 8-bit chiptune audio bank only when program uses audio built-ins
+        if has_audio {
+            while cg.rdata.len() % 4 != 0 {
+                cg.rdata.push(0);
+            }
+            cg.wfx_off = cg.rdata.len();
+            let mut wfx = [0u8; 20];
+            wfx[0..2].copy_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+            wfx[2..4].copy_from_slice(&1u16.to_le_bytes()); // mono
+            wfx[4..8].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+            wfx[8..12].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+            wfx[12..14].copy_from_slice(&1u16.to_le_bytes()); // blockAlign
+            wfx[14..16].copy_from_slice(&8u16.to_le_bytes()); // 8-bit
+            cg.rdata.extend_from_slice(&wfx);
+
+            let bank = build_audio_bank();
+            cg.bgm_off = cg.rdata.len();
+            cg.bgm_len = bank.bgm.len();
+            cg.rdata.extend_from_slice(&bank.bgm);
+            for s in &bank.sfx {
+                let off = cg.rdata.len();
+                let len = s.len();
+                cg.rdata.extend_from_slice(s);
+                cg.sfx_meta.push((off, len));
+            }
+        }
+
         cg.rt_print_str = cg.asm.new_label();
         cg.rt_print_cstr = cg.asm.new_label();
         cg.rt_print_i64 = cg.asm.new_label();
@@ -224,6 +357,10 @@ impl Codegen {
         cg.rt_win_rect = cg.asm.new_label();
         cg.rt_win_present = cg.asm.new_label();
         cg.rt_win_mouse = cg.asm.new_label();
+        cg.rt_win_key = cg.asm.new_label();
+        cg.rt_sfx_init = cg.asm.new_label();
+        cg.rt_sfx_play = cg.asm.new_label();
+        cg.rt_bgm_toggle = cg.asm.new_label();
 
         // Register user globals
         for g in &prog.globals {
@@ -761,6 +898,170 @@ impl Codegen {
         self.asm.mov_rr(Reg::Rsp, Reg::Rbp);
         self.asm.pop(Reg::Rbp);
         self.asm.ret();
+
+        // ---- __gw_win_key(rcx = vk) -> 1 only if our window is foreground AND key is down ----
+        self.asm.bind(self.rt_win_key);
+        self.asm.push(Reg::Rbp);
+        self.asm.mov_rr(Reg::Rbp, Reg::Rsp);
+        self.asm.sub_ri32(Reg::Rsp, 48); // [rbp-8] = vk
+        self.asm.mov_rbp_r(-8, Reg::Rcx);
+        self.asm.call_iat(IAT_GET_FOREGROUND_WINDOW);
+        self.asm.mov_r_data(Reg::Rcx, self.g_hwnd);
+        let l_k_active = self.asm.new_label();
+        self.asm.cmp_rr(Reg::Rax, Reg::Rcx);
+        self.asm.jcc(Cond::E, l_k_active);
+        self.asm.mov_ri64(Reg::Rax, 0);
+        self.asm.mov_rr(Reg::Rsp, Reg::Rbp);
+        self.asm.pop(Reg::Rbp);
+        self.asm.ret();
+        self.asm.bind(l_k_active);
+        self.asm.mov_r_rbp(Reg::Rcx, -8);
+        self.asm.call_iat(IAT_GET_ASYNC_KEY_STATE);
+        self.asm.shr_ri8(Reg::Rax, 15);
+        self.asm.mov_ri64(Reg::Rcx, 1);
+        self.asm.and_rr(Reg::Rax, Reg::Rcx);
+        self.asm.mov_rr(Reg::Rsp, Reg::Rbp);
+        self.asm.pop(Reg::Rbp);
+        self.asm.ret();
+
+        if self.has_audio {
+            // ---- __gw_sfx_init() ----
+            self.asm.bind(self.rt_sfx_init);
+            self.asm.push(Reg::Rbp);
+            self.asm.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.asm.sub_ri32(Reg::Rsp, 64);
+
+            // Open BGM channel: waveOutOpen(&g_hwave_bgm, WAVE_MAPPER, &wfx, 0, 0, 0)
+            self.asm.lea_rip(Reg::Rcx, FixupTarget::Data, self.g_hwave_bgm);
+            self.asm.mov_ri64(Reg::Rdx, 0xFFFF_FFFFu32 as i64);
+            self.asm.lea_rip(Reg::R8, FixupTarget::Rdata, self.wfx_off);
+            self.asm.mov_ri64(Reg::R9, 0);
+            self.asm.mov_rsp_disp_r(32, Reg::R9);
+            self.asm.mov_rsp_disp_r(40, Reg::R9);
+            self.asm.call_iat(IAT_WAVE_OUT_OPEN);
+            let l_no_bgm = self.asm.new_label();
+            self.asm.test_rr(Reg::Rax, Reg::Rax);
+            self.asm.jcc(Cond::Ne, l_no_bgm);
+
+            // Fill BGM WAVEHDR (WHDR_BEGINLOOP|WHDR_ENDLOOP = 0x0C, dwLoops = 0xFFFFFFFF)
+            self.asm.lea_rip(Reg::R10, FixupTarget::Data, self.g_bgm_hdr);
+            self.asm.lea_rip(Reg::Rax, FixupTarget::Rdata, self.bgm_off);
+            self.asm.mov_mem_disp_r(Reg::R10, 0, Reg::Rax);
+            self.asm.mov_ri64(Reg::Rax, self.bgm_len as i64);
+            self.asm.mov_mem_disp_r32(Reg::R10, 8, Reg::Rax);
+            self.asm.mov_ri64(Reg::Rax, 0x0C);
+            self.asm.mov_mem_disp_r32(Reg::R10, 24, Reg::Rax);
+            self.asm.mov_ri64(Reg::Rax, 0xFFFF_FFFFu32 as i64);
+            self.asm.mov_mem_disp_r32(Reg::R10, 28, Reg::Rax);
+
+            self.asm.mov_r_data(Reg::Rcx, self.g_hwave_bgm);
+            self.asm.lea_rip(Reg::Rdx, FixupTarget::Data, self.g_bgm_hdr);
+            self.asm.mov_ri64(Reg::R8, 48);
+            self.asm.call_iat(IAT_WAVE_OUT_PREPARE_HEADER);
+
+            self.asm.mov_r_data(Reg::Rcx, self.g_hwave_bgm);
+            self.asm.lea_rip(Reg::Rdx, FixupTarget::Data, self.g_bgm_hdr);
+            self.asm.mov_ri64(Reg::R8, 48);
+            self.asm.call_iat(IAT_WAVE_OUT_WRITE);
+            self.asm.bind(l_no_bgm);
+
+            // Open SFX channel: waveOutOpen(&g_hwave_sfx, WAVE_MAPPER, &wfx, 0, 0, 0)
+            self.asm.lea_rip(Reg::Rcx, FixupTarget::Data, self.g_hwave_sfx);
+            self.asm.mov_ri64(Reg::Rdx, 0xFFFF_FFFFu32 as i64);
+            self.asm.lea_rip(Reg::R8, FixupTarget::Rdata, self.wfx_off);
+            self.asm.mov_ri64(Reg::R9, 0);
+            self.asm.mov_rsp_disp_r(32, Reg::R9);
+            self.asm.mov_rsp_disp_r(40, Reg::R9);
+            self.asm.call_iat(IAT_WAVE_OUT_OPEN);
+            let l_no_sfx = self.asm.new_label();
+            self.asm.test_rr(Reg::Rax, Reg::Rax);
+            self.asm.jcc(Cond::Ne, l_no_sfx);
+
+            for i in 0..NUM_SFX {
+                let (off, len) = self.sfx_meta[i];
+                let slot = self.g_sfx_hdrs + i * 6;
+                self.asm.lea_rip(Reg::R10, FixupTarget::Data, slot);
+                self.asm.lea_rip(Reg::Rax, FixupTarget::Rdata, off);
+                self.asm.mov_mem_disp_r(Reg::R10, 0, Reg::Rax);
+                self.asm.mov_ri64(Reg::Rax, len as i64);
+                self.asm.mov_mem_disp_r32(Reg::R10, 8, Reg::Rax);
+                self.asm.mov_ri64(Reg::Rax, 0);
+                self.asm.mov_mem_disp_r32(Reg::R10, 24, Reg::Rax);
+                self.asm.mov_ri64(Reg::Rax, 1);
+                self.asm.mov_mem_disp_r32(Reg::R10, 28, Reg::Rax);
+
+                self.asm.mov_r_data(Reg::Rcx, self.g_hwave_sfx);
+                self.asm.lea_rip(Reg::Rdx, FixupTarget::Data, slot);
+                self.asm.mov_ri64(Reg::R8, 48);
+                self.asm.call_iat(IAT_WAVE_OUT_PREPARE_HEADER);
+            }
+            self.asm.bind(l_no_sfx);
+
+            self.asm.mov_rr(Reg::Rsp, Reg::Rbp);
+            self.asm.pop(Reg::Rbp);
+            self.asm.ret();
+
+            // ---- __gw_sfx_play(rcx = id 0..12) ----
+            self.asm.bind(self.rt_sfx_play);
+            self.asm.push(Reg::Rbp);
+            self.asm.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.asm.sub_ri32(Reg::Rsp, 48); // [rbp-8] = hdr ptr
+            let l_sp_ret = self.asm.new_label();
+            self.asm.mov_r_data(Reg::Rax, self.g_hwave_sfx);
+            self.asm.test_rr(Reg::Rax, Reg::Rax);
+            self.asm.jcc(Cond::E, l_sp_ret);
+            self.asm.mov_ri64(Reg::Rdx, 0);
+            self.asm.cmp_rr(Reg::Rcx, Reg::Rdx);
+            self.asm.jcc(Cond::L, l_sp_ret);
+            self.asm.mov_ri64(Reg::Rdx, NUM_SFX as i64);
+            self.asm.cmp_rr(Reg::Rcx, Reg::Rdx);
+            self.asm.jcc(Cond::Ge, l_sp_ret);
+            // hdr = &g_sfx_hdrs + id * 48
+            self.asm.mov_ri64(Reg::Rdx, 48);
+            self.asm.imul_rr(Reg::Rcx, Reg::Rdx);
+            self.asm.lea_rip(Reg::Rdx, FixupTarget::Data, self.g_sfx_hdrs);
+            self.asm.add_rr(Reg::Rdx, Reg::Rcx);
+            self.asm.mov_rbp_r(-8, Reg::Rdx);
+            // waveOutReset(hSfx) then waveOutWrite(hSfx, hdr, 48)
+            self.asm.mov_rr(Reg::Rcx, Reg::Rax);
+            self.asm.call_iat(IAT_WAVE_OUT_RESET);
+            self.asm.mov_r_data(Reg::Rcx, self.g_hwave_sfx);
+            self.asm.mov_r_rbp(Reg::Rdx, -8);
+            self.asm.mov_ri64(Reg::R8, 48);
+            self.asm.call_iat(IAT_WAVE_OUT_WRITE);
+            self.asm.bind(l_sp_ret);
+            self.asm.mov_rr(Reg::Rsp, Reg::Rbp);
+            self.asm.pop(Reg::Rbp);
+            self.asm.ret();
+
+            // ---- __gw_bgm_toggle() -> 1 if playing, 0 if muted ----
+            self.asm.bind(self.rt_bgm_toggle);
+            self.asm.push(Reg::Rbp);
+            self.asm.mov_rr(Reg::Rbp, Reg::Rsp);
+            self.asm.sub_ri32(Reg::Rsp, 32);
+            let l_bm_ret = self.asm.new_label();
+            let l_bm_unmute = self.asm.new_label();
+            self.asm.mov_r_data(Reg::Rcx, self.g_hwave_bgm);
+            self.asm.test_rr(Reg::Rcx, Reg::Rcx);
+            self.asm.jcc(Cond::E, l_bm_ret);
+            self.asm.mov_r_data(Reg::Rax, self.g_bgm_muted);
+            self.asm.test_rr(Reg::Rax, Reg::Rax);
+            self.asm.jcc(Cond::Ne, l_bm_unmute);
+            self.asm.mov_ri64(Reg::Rax, 1);
+            self.asm.mov_data_r(self.g_bgm_muted, Reg::Rax);
+            self.asm.call_iat(IAT_WAVE_OUT_PAUSE);
+            self.asm.mov_ri64(Reg::Rax, 0);
+            self.asm.jmp(l_bm_ret);
+            self.asm.bind(l_bm_unmute);
+            self.asm.mov_ri64(Reg::Rax, 0);
+            self.asm.mov_data_r(self.g_bgm_muted, Reg::Rax);
+            self.asm.call_iat(IAT_WAVE_OUT_RESTART);
+            self.asm.mov_ri64(Reg::Rax, 1);
+            self.asm.bind(l_bm_ret);
+            self.asm.mov_rr(Reg::Rsp, Reg::Rbp);
+            self.asm.pop(Reg::Rbp);
+            self.asm.ret();
+        }
     }
 
     fn alloc_local(&mut self, name: &str, ty: Ty) -> i32 {
@@ -1360,10 +1661,7 @@ impl Codegen {
                     "win_key" if args.len() == 1 => {
                         self.compile_expr(&args[0])?;
                         self.asm.mov_rr(Reg::Rcx, Reg::Rax);
-                        self.asm.call_iat(IAT_GET_ASYNC_KEY_STATE);
-                        self.asm.shr_ri8(Reg::Rax, 15);
-                        self.asm.mov_ri64(Reg::Rcx, 1);
-                        self.asm.and_rr(Reg::Rax, Reg::Rcx);
+                        self.asm.call_label(self.rt_win_key);
                         return Ok(());
                     }
                     "win_mouse_x" if args.is_empty() => {
@@ -1378,10 +1676,29 @@ impl Codegen {
                     }
                     "win_mouse_down" if args.is_empty() => {
                         self.asm.mov_ri64(Reg::Rcx, 1); // VK_LBUTTON
-                        self.asm.call_iat(IAT_GET_ASYNC_KEY_STATE);
-                        self.asm.shr_ri8(Reg::Rax, 15);
-                        self.asm.mov_ri64(Reg::Rcx, 1);
-                        self.asm.and_rr(Reg::Rax, Reg::Rcx);
+                        self.asm.call_label(self.rt_win_key);
+                        return Ok(());
+                    }
+                    "sfx_init" if args.is_empty() => {
+                        if self.has_audio {
+                            self.asm.call_label(self.rt_sfx_init);
+                        }
+                        return Ok(());
+                    }
+                    "sfx_play" if args.len() == 1 => {
+                        self.compile_expr(&args[0])?;
+                        if self.has_audio {
+                            self.asm.mov_rr(Reg::Rcx, Reg::Rax);
+                            self.asm.call_label(self.rt_sfx_play);
+                        }
+                        return Ok(());
+                    }
+                    "bgm_toggle" if args.is_empty() => {
+                        if self.has_audio {
+                            self.asm.call_label(self.rt_bgm_toggle);
+                        } else {
+                            self.asm.mov_ri64(Reg::Rax, 0);
+                        }
                         return Ok(());
                     }
                     "mem_alloc" if args.len() == 1 => {
