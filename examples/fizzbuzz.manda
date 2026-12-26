@@ -1,0 +1,30 @@
+# Example 3: FizzBuzz + Prime counter in pure GrapeLang!
+
+fn isPrime(n: i64) -> bool:
+    if n < 2:
+        return false
+    var d = 2
+    while d * d <= n:
+        if n % d == 0:
+            return false
+        d += 1
+    return true
+
+fn main() -> void:
+    print("=== FizzBuzz 1..=15 ===")
+    for i in 1..=15:
+        if i % 15 == 0:
+            print("FizzBuzz")
+        elif i % 3 == 0:
+            print("Fizz")
+        elif i % 5 == 0:
+            print("Buzz")
+        else:
+            print(i)
+
+    var primes = 0
+    for n in 2..=100:
+        if isPrime(n):
+            primes += 1
+    assert primes == 25
+    print(f"Primes in 2..=100: {primes}")

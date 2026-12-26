@@ -1,0 +1,2 @@
+*.manda linguist-language=GrapeLang linguist-detectable=true
+*.rs linguist-language=Rust

@@ -1,0 +1,11 @@
+# Example 1: Hello World in GrapeLang compiled to native Windows x86-64 .exe!
+
+fn greet(name: String, num: i64) -> void:
+    print(f"Hello from {name} #{num}!")
+
+fn main() -> void:
+    val x = 21 * 2
+    assert x == 42
+    greet("GrapeLang on Windows x64", x)
+    print(f"Math check: 7 + 8 * 5 = {7 + 8 * 5}")
+    print(f"Bool check: {x > 40}")

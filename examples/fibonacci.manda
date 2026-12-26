@@ -1,0 +1,27 @@
+# Example 2: Recursive & Iterative Fibonacci compiled to native x86-64!
+
+fn fibRec(n: i64) -> i64:
+    if n <= 1:
+        return n
+    return fibRec(n - 1) + fibRec(n - 2)
+
+fn fibIter(n: i64) -> i64:
+    var a = 0
+    var b = 1
+    for i in 0..n:
+        val next = a + b
+        a = b
+        b = next
+    return a
+
+fn main() -> void:
+    val t0 = ticks()
+    val r = fibRec(24)
+    val t1 = ticks()
+    val it = fibIter(45)
+    assert r == 46368
+    assert it == 1134903170
+    print(f"fibRec(24) = {r} (native x64 in {t1 - t0} ms)")
+    print(f"fibIter(45) = {it}")
+    for i in 0..=10:
+        print(f"fib({i}) = {fibIter(i)}")
